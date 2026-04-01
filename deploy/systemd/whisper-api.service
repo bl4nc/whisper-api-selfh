@@ -1,0 +1,25 @@
+[Unit]
+Description=Whisper FastAPI service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rafl
+Group=rafl
+WorkingDirectory=/home/rafl/whisper-api
+EnvironmentFile=-/home/rafl/whisper-api/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/rafl/whisper-api/venv/bin/python /home/rafl/whisper-api/app.py
+Restart=always
+RestartSec=5
+TimeoutStartSec=900
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
