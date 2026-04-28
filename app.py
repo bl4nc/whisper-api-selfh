@@ -85,6 +85,8 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "large-v3")
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "pt")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cuda")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "float16")
+WHISPER_CPU_COMPUTE_TYPE = env_str("WHISPER_CPU_COMPUTE_TYPE", "int8")
+WHISPER_ALLOW_CPU_FALLBACK = env_bool("WHISPER_ALLOW_CPU_FALLBACK", True)
 WHISPER_CPU_THREADS = env_int("WHISPER_CPU_THREADS", CPU_COUNT)
 WHISPER_NUM_WORKERS = env_int("WHISPER_NUM_WORKERS", 2)
 WHISPER_BEAM_SIZE = env_int("WHISPER_BEAM_SIZE", 5)
@@ -249,21 +251,69 @@ QUALITY_NEGATIVE_HINTS = (
 )
 
 
-def build_model() -> tuple[WhisperModel, BatchedInferencePipeline]:
+def build_pipeline(
+    *,
+    device: str,
+    compute_type: str,
+) -> tuple[WhisperModel, BatchedInferencePipeline]:
     model_kwargs = {}
     if WHISPER_FLASH_ATTENTION:
         model_kwargs["flash_attention"] = True
 
     model = WhisperModel(
         WHISPER_MODEL,
-        device=WHISPER_DEVICE,
-        compute_type=WHISPER_COMPUTE_TYPE,
+        device=device,
+        compute_type=compute_type,
         cpu_threads=WHISPER_CPU_THREADS,
         num_workers=WHISPER_NUM_WORKERS,
         **model_kwargs,
     )
 
     return model, BatchedInferencePipeline(model)
+
+
+def should_fallback_to_cpu(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return any(
+        hint in message
+        for hint in (
+            "cuda failed",
+            "cuda driver version is insufficient",
+            "cuda error",
+            "cudnn",
+            "cuda runtime version",
+        )
+    )
+
+
+def build_model() -> tuple[WhisperModel, BatchedInferencePipeline, str, str, bool]:
+    requested_device = WHISPER_DEVICE
+    requested_compute_type = WHISPER_COMPUTE_TYPE
+
+    try:
+        model, pipeline = build_pipeline(
+            device=requested_device,
+            compute_type=requested_compute_type,
+        )
+        return model, pipeline, requested_device, requested_compute_type, False
+    except RuntimeError as exc:
+        if not (
+            WHISPER_ALLOW_CPU_FALLBACK
+            and requested_device.lower() == "cuda"
+            and should_fallback_to_cpu(exc)
+        ):
+            raise
+
+        logger.warning(
+            "Failed to initialize Whisper on CUDA (%s). Falling back to CPU with compute_type=%s.",
+            exc,
+            WHISPER_CPU_COMPUTE_TYPE,
+        )
+        model, pipeline = build_pipeline(
+            device="cpu",
+            compute_type=WHISPER_CPU_COMPUTE_TYPE,
+        )
+        return model, pipeline, "cpu", WHISPER_CPU_COMPUTE_TYPE, True
 
 
 def save_upload_to_temp(file: UploadFile) -> str:
@@ -2234,7 +2284,7 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     logger.info(
-        "Loading Whisper model=%s device=%s compute_type=%s cpu_threads=%s num_workers=%s batch_size=%s preprocess=%s profile=%s",
+        "Loading Whisper model=%s requested_device=%s requested_compute_type=%s cpu_threads=%s num_workers=%s batch_size=%s preprocess=%s profile=%s",
         WHISPER_MODEL,
         WHISPER_DEVICE,
         WHISPER_COMPUTE_TYPE,
@@ -2245,9 +2295,14 @@ async def lifespan(app: FastAPI):
         AUDIO_PREPROCESS_PROFILE,
     )
     validate_runtime_config()
-    model, pipeline = await run_in_threadpool(build_model)
+    model, pipeline, runtime_device, runtime_compute_type, cpu_fallback_used = await run_in_threadpool(
+        build_model
+    )
     app.state.model = model
     app.state.pipeline = pipeline
+    app.state.runtime_device = runtime_device
+    app.state.runtime_compute_type = runtime_compute_type
+    app.state.cpu_fallback_used = cpu_fallback_used
     app.state.jobs: dict[str, dict[str, Any]] = {}
     app.state.jobs_lock = Lock()
     app.state.whisperx_lock = Lock()
@@ -2274,6 +2329,9 @@ async def health():
         "model": WHISPER_MODEL,
         "device": WHISPER_DEVICE,
         "compute_type": WHISPER_COMPUTE_TYPE,
+        "runtime_device": app.state.runtime_device,
+        "runtime_compute_type": app.state.runtime_compute_type,
+        "cpu_fallback_used": app.state.cpu_fallback_used,
         "audio_preprocess_enabled": AUDIO_PREPROCESS_ENABLED,
         "audio_preprocess_profile": AUDIO_PREPROCESS_PROFILE if AUDIO_PREPROCESS_ENABLED else None,
         "async_max_workers": ASYNC_MAX_WORKERS,
